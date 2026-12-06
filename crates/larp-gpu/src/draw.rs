@@ -438,16 +438,21 @@ pub(crate) struct State {
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
     input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    /// The count of changes (`crate::descriptor::stage::seq`) up to which
+    /// no change told met the copies of those recordings: a recording
+    /// stands past a change that meets none of its copies' bytes.
+    input_seq: u64,
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
 /// rests on, beside the title's own set calls (which empty the note): the
 /// list and its refreshes ([`HostList::refresh_key`]: another host list has
 /// nothing set, and after the list's refreshes were emptied each copy is
-/// asked again), the count of changes and the frame the host copies were
-/// found at (as [`Memo`] keeps its answers), and the pipeline's vertex slots
-/// (0 for the index buffer).
-type InputKey = ((u64, u64), u64, u64, u32);
+/// asked again), the frame the host copies were found in (as [`Memo`]
+/// keeps its answers), and the pipeline's vertex slots (0 for the index
+/// buffer). A change told that meets a copy's bytes empties the note too
+/// ([`State::input_buffers`]).
+type InputKey = ((u64, u64), u64, u32);
 
 /// The host resource of a view made at a single slot of a list's own
 /// ([`State::held`]).
@@ -510,10 +515,14 @@ const MEMO_SLOTS: usize = 64;
 
 /// The host copies `crate::shadow::find` gave a list's draws, by (address,
 /// length), one per slot by a hash of the two (a later answer takes the
-/// slot); bytes of the fed heap are answered ahead of it ([`Memo::find`]). An answer stands while no change was told
-/// (`crate::descriptor::stage::seq`: every change of what `find` answers
-/// for an address is told, `crate::shadow`), in the frame it was given in.
-/// Emptied when the count moves or the frame changes (at the next ask), and
+/// slot); bytes of the fed heap are answered ahead of it ([`Memo::find`]). An answer stands while no change told
+/// meets its bytes (`crate::descriptor::stage::seq`: every change of what
+/// `find` answers for an address is told with the addresses it is for,
+/// `crate::shadow`), in the frame it was given in: when the count moves,
+/// the answers a change since meets go ([`Memo::moved`]), every one if the
+/// changes since are more than [`CHANGES_LOOKED`]. (A texture event, which
+/// tells its own address, used to empty every list's memo.)
+/// Emptied when the frame changes (at the next ask), and
 /// when the list's tables are done or its state cleared: it holds copies no
 /// longer than the list's own refreshes do, and never keeps a window of
 /// memory outside buffers from being let go once its list has run
@@ -529,12 +538,52 @@ struct Memo {
     frame: u64,
 }
 
+/// The changes since its count that a [`Memo`] or an input recording
+/// ([`State::input_buffers`]) looks through: with more, everything it keeps
+/// goes.
+const CHANGES_LOOKED: usize = 16;
+
+/// Whether title memory `[address, address + len)` meets one of `changes`
+/// (start, end).
+fn change_meets(changes: &[(u64, u64)], address: u64, len: u64) -> bool {
+    let end = address.saturating_add(len.max(1));
+    changes.iter().any(|&(start, until)| start < end && address < until)
+}
+
+/// The changes told after count `after` up to `upto`, if there are no more
+/// than [`CHANGES_LOOKED`] and the log has them ([`crate::descriptor::stage::changes_into`]).
+fn changes_since(after: u64, upto: u64, into: &mut [(u64, u64); CHANGES_LOOKED]) -> Option<&[(u64, u64)]> {
+    let n = crate::descriptor::stage::changes_into(after, upto, into)?;
+    Some(&into[..n])
+}
+
 impl Memo {
     fn clear(&mut self) {
         if self.filled > 0 {
             self.slots.iter_mut().for_each(|s| *s = None);
             self.filled = 0;
         }
+    }
+
+    /// The count of changes is `seq` now: the answers a change told since
+    /// the memo's count meets go, or every one if those changes are not
+    /// all to be had ([`changes_since`]).
+    fn moved(&mut self, seq: u64) {
+        if self.filled > 0 {
+            let mut changes = [(0, 0); CHANGES_LOOKED];
+            match changes_since(self.seq, seq, &mut changes) {
+                Some(changes) => {
+                    for slot in &mut self.slots {
+                        if slot.as_ref().is_some_and(|(a, l, _)| change_meets(changes, *a, *l)) {
+                            *slot = None;
+                            self.filled -= 1;
+                        }
+                    }
+                }
+                None => self.clear(),
+            }
+        }
+        self.seq = seq;
     }
 
     /// The copy `crate::shadow::find(address, len)` gives now: kept, or
@@ -570,10 +619,12 @@ impl Memo {
         // Before the find: a change it does not see moves the count after.
         let seq = crate::descriptor::stage::seq();
         let frame = crate::frame::current();
-        if seq != self.seq || frame != self.frame {
+        if frame != self.frame {
             self.clear();
             self.seq = seq;
             self.frame = frame;
+        } else if seq != self.seq {
+            self.moved(seq);
         }
         if self.slots.is_empty() {
             self.slots.resize_with(MEMO_SLOTS, || None);
@@ -594,7 +645,7 @@ impl Memo {
                     address,
                     len,
                     self.seq,
-                    None,
+                    Some((address, address.saturating_add(len.max(1)))),
                     Some((shadow, address, len)),
                     fresh.as_ref().map(|f| (f, address, len)),
                 );
@@ -2028,6 +2079,7 @@ impl State {
             input_vertex,
             input_index,
             input_copies,
+            input_seq,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -2087,6 +2139,8 @@ impl State {
         *input_vertex = None;
         *input_index = None;
         input_copies.clear();
+        // (No copies: the next draw's count stands for what it finds.)
+        let _ = input_seq;
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -2743,9 +2797,13 @@ impl State {
     fn input_buffers(&mut self, list: &HostList, slots: u32, indexed: bool) -> bool {
         let l = &list.list;
         // Before the finds: a change they do not see moves the count after.
-        let at = (list.refresh_key(), crate::descriptor::stage::seq(), crate::frame::current());
-        let vertex_key = (at.0, at.1, at.2, slots);
-        let index_key = (at.0, at.1, at.2, 0);
+        let seq = crate::descriptor::stage::seq();
+        if seq != self.input_seq {
+            self.inputs_moved(seq);
+        }
+        let at = (list.refresh_key(), crate::frame::current());
+        let vertex_key = (at.0, at.1, slots);
+        let index_key = (at.0, at.1, 0);
         let vertex_stands = self.input_vertex == Some(vertex_key);
         let index_stands = !indexed || self.input_index == Some(index_key);
         // What stands: its copies' use noted.
@@ -2814,6 +2872,34 @@ impl State {
             self.input_index = Some(index_key);
         }
         true
+    }
+
+    /// The count of changes is `seq` now: a recording of the vertex buffers
+    /// or the index buffer one of whose copies a change told since meets is
+    /// made again at the next draw, as are both if those changes are not
+    /// all to be had ([`changes_since`]).
+    fn inputs_moved(&mut self, seq: u64) {
+        if self.input_vertex.is_some() || self.input_index.is_some() {
+            let mut changes = [(0, 0); CHANGES_LOOKED];
+            match changes_since(self.input_seq, seq, &mut changes) {
+                Some(changes) => {
+                    for &(index, _, address, len) in &self.input_copies {
+                        if change_meets(changes, address, len) {
+                            if index {
+                                self.input_index = None;
+                            } else {
+                                self.input_vertex = None;
+                            }
+                        }
+                    }
+                }
+                None => {
+                    self.input_vertex = None;
+                    self.input_index = None;
+                }
+            }
+        }
+        self.input_seq = seq;
     }
 
     /// The render targets and the depth texture noted as the draw uses
