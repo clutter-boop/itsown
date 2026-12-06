@@ -427,7 +427,7 @@ const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
 
 /// A shader view or sampler as the title described it (descriptions in the
 /// host's layout, kept as words), for the host to build its own from.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum View {
     /// Constant buffer: GPU address and size.
     Constant(u64, u32),
@@ -494,7 +494,10 @@ impl View {
 struct Views {
     /// Each entry's view and generation.
     list: Vec<(View, u32)>,
-    index: std::collections::BTreeMap<View, u32>,
+    /// Each view's entry. Hashed: a lookup is a hash of the view's words
+    /// and a compare, where the tree it was took some twenty compares of
+    /// views a hundred bytes long, each in a node of its own.
+    index: std::collections::HashMap<View, u32, ViewHash>,
     /// Entries naming each resource.
     by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
     free: Vec<u32>,
@@ -503,9 +506,18 @@ struct Views {
     shapes: usize,
 }
 
-static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
+/// The table's hash (SipHash with fixed keys: the views are the title's,
+/// not an attacker's).
+type ViewHash = std::hash::BuildHasherDefault<std::hash::DefaultHasher>;
+
+/// The table, read by every thread that makes a host view of an entry and
+/// written only where an entry is made, freed or a shape numbered: a view
+/// the title made before is found under the read lock, so the title's
+/// threads that write views and the recording threads that make them do
+/// not wait for each other to read it.
+static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     list: Vec::new(),
-    index: std::collections::BTreeMap::new(),
+    index: std::collections::HashMap::with_hasher(ViewHash::new()),
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
     shapes: 0,
@@ -639,7 +651,7 @@ fn shape_number(shape: Shape) -> Option<u32> {
         Err(_) => {
             #[cfg(feature = "diagnostics")]
             had(2);
-            VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?
+            VIEWS.write().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?
         }
     };
     SHAPE_NUMBERS.with_borrow_mut(|kept| {
@@ -755,6 +767,13 @@ impl Views {
         Some(at as u32)
     }
 
+    /// The record words of `view` as a table entry if it has one: its entry
+    /// and that entry's generation.
+    fn found(&self, view: &View) -> Option<[u32; 2]> {
+        let &i = self.index.get(view)?;
+        Some([i, self.list[i as usize].1])
+    }
+
     /// The record words of `view` as a table entry: its entry (a new or a
     /// freed one if the view is not there yet) and that entry's generation.
     fn entry(&mut self, view: View) -> [u32; 2] {
@@ -810,13 +829,19 @@ fn words_for(view: View) -> [u32; 2] {
         }
         _ => {}
     }
-    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view)
+    // Most views the title writes it wrote before: found under the read
+    // lock. (A view made meanwhile by another thread is found again under
+    // the write lock, by `entry`.)
+    if let Some(words) = VIEWS.read().unwrap_or_else(|e| e.into_inner()).found(&view) {
+        return words;
+    }
+    VIEWS.write().unwrap_or_else(|e| e.into_inner()).entry(view)
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
 /// free for reuse, and the bytes the table and its index hold for them (an
-/// estimate: an entry of the table, and one of the index with its share of
-/// a tree node; the shapes, and the pages of their index); then the entries that are constant
+/// estimate: an entry of the table, and one of the index with its share of the
+/// map's spare room; the shapes, and the pages of their index); then the entries that are constant
 /// buffer views and views of placed memory (those that did not fit a
 /// record), the shapes of
 /// placed views kept, and the views named whole in their records since the
@@ -824,7 +849,7 @@ fn words_for(view: View) -> [u32; 2] {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn views_kept() -> [u64; 8] {
     use std::sync::atomic::Ordering::Relaxed;
-    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
     let each = size_of::<(View, u32)>() as u64;
     let shape = size_of::<Shape>() as u64;
     let (mut constants, mut placed) = (0, 0);
@@ -1251,7 +1276,7 @@ pub(crate) fn forget(resource: usize) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&resource);
-    let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut views = VIEWS.write().unwrap_or_else(|e| e.into_inner());
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
@@ -1287,7 +1312,7 @@ pub(crate) fn forget(resource: usize) {
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
-            let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+            let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
             let (view, current) = views.list.get(i as usize)?;
             (*current == generation).then(|| view.clone())
         }
