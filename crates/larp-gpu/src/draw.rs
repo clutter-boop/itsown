@@ -1654,6 +1654,16 @@ struct Picks {
     /// spans out from every slot at every pass was most of the pass (some
     /// 80,000 slots for 6,400 copies, each hashed into a map made anew).
     spans: crate::host::FastMap<usize, Span>,
+    /// [`Picks::spans`] as a pass refreshes them: (copy, lowest beginning,
+    /// highest end), each copy once ([`Picks::flatten`]), with each copy's
+    /// place in it by the copy's address, and the copies whose span a take
+    /// or a put changed since. A pass names some 1,000 slots of 80,000 and
+    /// changes few of 6,000 copies' spans; working the list out of every
+    /// span's ends at every pass, with a count taken of each copy, was the
+    /// pass's floor.
+    flat: std::sync::Arc<Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>>,
+    flat_at: crate::host::FastMap<usize, usize>,
+    dirty: Vec<usize>,
     /// The slots whose view reads a copy.
     views: u32,
 }
@@ -1676,6 +1686,7 @@ impl Picks {
         if let Some((shadow, from, to)) = &was.copy {
             let key = std::sync::Arc::as_ptr(shadow) as usize;
             if let Some(span) = self.spans.get_mut(&key) {
+                self.dirty.push(key);
                 for (ends, at) in [(&mut span.from, from), (&mut span.to, to)] {
                     if let Some(n) = ends.get_mut(at) {
                         *n -= 1;
@@ -1704,6 +1715,7 @@ impl Picks {
             self.by_entry.insert((entry, slot));
         }
         if let Some((shadow, from, to)) = &picked.copy {
+            self.dirty.push(std::sync::Arc::as_ptr(shadow) as usize);
             let span = self.spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert_with(|| Span {
                 shadow: shadow.clone(),
                 from: Default::default(),
@@ -1715,6 +1727,44 @@ impl Picks {
         }
         self.by_watch.entry(picked.watch).or_default().insert(slot);
         self.slots.insert(slot, picked);
+    }
+
+    /// [`Picks::flat`] brought up to date with the spans the takes and puts
+    /// since the last call changed, shared for the pass's refreshes. (The
+    /// list holds the copies it names, so a copy's address in it is not
+    /// another's until its entry is replaced here.)
+    #[allow(clippy::type_complexity)]
+    fn flatten(&mut self) -> std::sync::Arc<Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>> {
+        if !self.dirty.is_empty() {
+            let mut dirty = std::mem::take(&mut self.dirty);
+            dirty.sort_unstable();
+            dirty.dedup();
+            // (The last pass's share is gone by now: no copy is made.)
+            let flat = std::sync::Arc::make_mut(&mut self.flat);
+            for key in dirty.drain(..) {
+                let now = self
+                    .spans
+                    .get(&key)
+                    .and_then(|span| Some((span.shadow.clone(), *span.from.keys().next()?, *span.to.keys().next_back()?)));
+                match (self.flat_at.get(&key).copied(), now) {
+                    (Some(i), Some(entry)) => flat[i] = entry,
+                    (None, Some(entry)) => {
+                        self.flat_at.insert(key, flat.len());
+                        flat.push(entry);
+                    }
+                    (Some(i), None) => {
+                        self.flat_at.remove(&key);
+                        flat.swap_remove(i);
+                        if let Some(moved) = flat.get(i) {
+                            self.flat_at.insert(std::sync::Arc::as_ptr(&moved.0) as usize, i);
+                        }
+                    }
+                    (None, None) => {}
+                }
+            }
+            self.dirty = dirty;
+        }
+        self.flat.clone()
     }
 
     /// What a look at a slot no event named found changed, as an index of
@@ -3678,11 +3728,7 @@ impl State {
         }
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
-        let spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = picks
-            .spans
-            .values()
-            .filter_map(|span| Some((span.shadow.clone(), *span.from.keys().next()?, *span.to.keys().next_back()?)))
-            .collect();
+        let spans = picks.flatten();
         drop(kept);
         let bytes: u64 = spans.iter().map(|s| s.2 - s.1).sum();
         // Memory that is not write-watched is copied whole by every refresh.
@@ -3691,10 +3737,12 @@ impl State {
         // remembered): streamed geometry then drew from stale buffers, and
         // the garbage ended runs (the card stopped answering 14-90 frames
         // into the opening cutscene; with every frame it ran on). The pass
-        // costs some 30 ms a frame this way.
-        static WHOLE: std::sync::Mutex<Option<crate::host::FastMap<usize, u64>>> = std::sync::Mutex::new(None);
-        let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
-        let whole = whole.get_or_insert_with(Default::default);
+        // costs some 30 ms a frame this way. It runs once a frame (`FRAME`
+        // above) and names each copy once, so each is refreshed whole at
+        // most once a frame. (A map of each copy's last frame used to say
+        // so: a look and an insert for each of 6,000 copies a pass, and
+        // every copy's number kept for the run.)
+        //
         // The copies refreshed whole by this pass and their bytes, and those
         // only held (for the line below). A copy whose card buffer is the
         // layer's own (`Shadow::only_held`: memory the GPU owns, pieces, a
@@ -3703,19 +3751,8 @@ impl State {
         // nothing: the list only holds it.
         let (mut whole_n, mut whole_bytes) = (0u64, 0u64);
         let (mut held_n, mut held_bytes) = (0u64, 0u64);
-        for (shadow, from, to) in &spans {
+        for (shadow, from, to) in spans.iter() {
             if shadow.unwatched() {
-                // By the copy's number: a copy made where one let go was
-                // (`shadow::let_go_idle`) has never been refreshed.
-                let key = shadow.id() as usize;
-                // At most one whole refresh of it a frame.
-                const EVERY: u64 = 1;
-                match whole.get(&key) {
-                    Some(&last) if frame < last + EVERY => continue,
-                    _ => {
-                        whole.insert(key, frame);
-                    }
-                }
                 if shadow.only_held() {
                     held_n += 1;
                     held_bytes += to - from;
