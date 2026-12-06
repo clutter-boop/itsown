@@ -3986,7 +3986,7 @@ struct Line {
     written: Vec<(usize, usize)>,
     /// `written` by owner (`Shadow` pointer, or `0` for read-backs), joined
     /// per owner so an aliased `Shadow` refresh sees writes of other copies.
-    by_copy: Vec<(usize, usize, usize)>,
+    by_copy: ByCopy,
     /// Host lists in the flights.
     lists: usize,
     /// A settle has taken the line and is not done: a signal still goes
@@ -4018,7 +4018,7 @@ unsafe impl Send for Line {}
 static LINE: Mutex<Line> = Mutex::new(Line {
     line: Vec::new(),
     written: Vec::new(),
-    by_copy: Vec::new(),
+    by_copy: ByCopy::new(),
     lists: 0,
     settling: false,
     poke: false,
@@ -4160,17 +4160,14 @@ const SWEEP_SETTLE_MS: u64 = 5000;
 /// `by_copy`) as they were last changed, written under the line's lock
 /// ([`in_air_changed`]): the recording threads ask at every constant view,
 /// and do not wait for the line or for each other.
-#[allow(clippy::type_complexity)]
-static IN_AIR: std::sync::RwLock<(Vec<(usize, usize)>, Vec<(usize, usize, usize)>)> =
-    std::sync::RwLock::new((Vec::new(), Vec::new()));
+static IN_AIR: std::sync::RwLock<(Vec<(usize, usize)>, ByCopy)> = std::sync::RwLock::new((Vec::new(), ByCopy::new()));
 
 /// The line's `written` and `by_copy` are these now.
-fn in_air_changed(written: &[(usize, usize)], by_copy: &[(usize, usize, usize)]) {
+fn in_air_changed(written: &[(usize, usize)], by_copy: &ByCopy) {
     let mut now = IN_AIR.write().unwrap_or_else(|e| e.into_inner());
     now.0.clear();
     now.0.extend_from_slice(written);
-    now.1.clear();
-    now.1.extend_from_slice(by_copy);
+    now.1.clone_from(by_copy);
 }
 
 /// Whether title memory `[from, to)` lies in what flights in the air may
@@ -4186,10 +4183,7 @@ pub(crate) fn flights_write(from: usize, to: usize) -> bool {
 pub(crate) fn flights_write_only(copy: &crate::shadow::Shadow, from: usize, to: usize) -> bool {
     let owner = copy as *const crate::shadow::Shadow as usize;
     let now = IN_AIR.read().unwrap_or_else(|e| e.into_inner());
-    now.1
-        .iter()
-        .filter(|&&(_, a, b)| a < to && from < b)
-        .all(|&(o, _, _)| o == owner)
+    now.1.meeting(from, to).all(|(o, _, _)| o == owner)
 }
 
 /// Whether a fill of upload memory (`Step::Fill`: a table's or a root
@@ -4416,15 +4410,13 @@ fn plan_card_order(runs: &[&HostList]) {
         if line.written.is_empty() {
             return;
         }
-        let mut owners: Vec<(usize, Arc<crate::shadow::Shadow>)> = Vec::new();
+        // By the copy's address (each looked up by it below).
+        let mut owners: FastMap<usize, Arc<crate::shadow::Shadow>> = FastMap::default();
         for item in &line.line {
             if let Late::Run(flight) = item {
                 // (Closed ranges count as the copy's they came from.)
                 for shadow in flight.back.iter().map(|(s, _)| s).chain(flight.closed.iter().map(|(_, _, from)| from)) {
-                    let key = Arc::as_ptr(shadow) as usize;
-                    if !owners.iter().any(|o| o.0 == key) {
-                        owners.push((key, shadow.clone()));
-                    }
+                    owners.entry(Arc::as_ptr(shadow) as usize).or_insert_with(|| shadow.clone());
                 }
             }
         }
@@ -4465,7 +4457,7 @@ fn plan_card_order(runs: &[&HostList]) {
     // steps), by copy, as (list, from, to): asked for each fill and each
     // refresh below, where a search of all the steps cost 1.9% of the
     // submitting thread (a run's profile, `plan_card_order`'s `any`).
-    let mut gpu_writes: std::collections::HashMap<usize, Vec<(usize, usize, usize)>> = std::collections::HashMap::new();
+    let mut gpu_writes: FastMap<usize, Vec<(usize, usize, usize)>> = FastMap::default();
     for t in items.iter().filter(|t| t.kind == 4) {
         if let Some(c) = &t.shadow {
             gpu_writes.entry(Arc::as_ptr(c) as usize).or_default().push((t.list, t.from, t.to));
@@ -4484,7 +4476,7 @@ fn plan_card_order(runs: &[&HostList]) {
         FILL_LATE[3].fetch_add(met as u64, Ordering::Relaxed);
     }
     let one_owner = |from: usize, to: usize| -> Option<usize> {
-        let mut owners = by_copy.iter().filter(|&&(_, a, b)| a < to && from < b).map(|&(o, _, _)| o);
+        let mut owners = by_copy.meeting(from, to).map(|(o, _, _)| o);
         let first = owners.next()?;
         owners.all(|o| o == first).then_some(first)
     };
@@ -4496,14 +4488,14 @@ fn plan_card_order(runs: &[&HostList]) {
     let mut plan: std::collections::HashMap<usize, Planned> = std::collections::HashMap::new();
     // The buffers the card copies read and write: one list does them all,
     // and a buffer is not both (each stays in one state there).
-    let mut reads: Vec<usize> = Vec::new();
-    let mut writes: Vec<usize> = Vec::new();
-    fn take(reads: &mut Vec<usize>, writes: &mut Vec<usize>, from: &[usize], to: usize) -> bool {
+    let mut reads: FastSet<usize> = FastSet::default();
+    let mut writes: FastSet<usize> = FastSet::default();
+    fn take(reads: &mut FastSet<usize>, writes: &mut FastSet<usize>, from: &[usize], to: usize) -> bool {
         if from.iter().any(|f| writes.contains(f) || *f == to) || reads.contains(&to) {
             return false;
         }
         reads.extend(from.iter().copied());
-        writes.push(to);
+        writes.insert(to);
         true
     }
     for (n, t) in items.iter().enumerate() {
@@ -4543,7 +4535,7 @@ fn plan_card_order(runs: &[&HostList]) {
                     if !usable(&source, src, len) || !usable(&dest, dst, len) || key(&source) == key(&dest) {
                         return Err("the fed heap's copy, too short, or the same copy");
                     }
-                    if by_copy.iter().any(|&(o, a, b)| a < src + len && src < b && o != key(&source)) {
+                    if by_copy.meeting(src, src + len).any(|(o, _, _)| o != key(&source)) {
                         return Err("another copy's shaders write its source");
                     }
                     // The other steps over the destination's bytes. One before
@@ -4632,15 +4624,19 @@ fn plan_card_order(runs: &[&HostList]) {
                     // CPU writes nothing there that the card copy wrote.
                     let mut pieces = Vec::new();
                     let mut sources = Vec::new();
-                    for &(o, a, b) in by_copy.iter().filter(|&&(o, a, b)| o != mine && a < to && from < b) {
+                    // (In the order of the ranges by owner, as a look at all
+                    // of them gave: the pieces are copied in that order.)
+                    let mut met: Vec<(usize, usize, usize)> = by_copy.meeting(from, to).filter(|&(o, _, _)| o != mine).collect();
+                    met.sort_unstable();
+                    for (o, a, b) in met {
                         let (a, b) = (a.max(from), b.min(to));
                         if o == 0 {
                             return Err("a read-back writes those bytes");
                         }
-                        if by_copy.iter().any(|&(p, c, d)| p != o && c < b && a < d) {
+                        if by_copy.meeting(a, b).any(|(p, _, _)| p != o) {
                             return Err("two copies' shaders write the same bytes");
                         }
-                        let source = owners.iter().find(|w| w.0 == o).map(|w| w.1.clone()).ok_or("the writing flight is being landed")?;
+                        let source = owners.get(&o).cloned().ok_or("the writing flight is being landed")?;
                         if !usable(&source, a, b - a) || !usable(copy, a, b - a) {
                             return Err("the fed heap's copy, or too short");
                         }
@@ -4795,17 +4791,8 @@ fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
 
 /// Whether `[from, to)` of `copy` overlaps an in-flight write belonging to
 /// another host copy or to a read-back (`owner == 0`).
-fn touches_other(
-    written: &[(usize, usize)],
-    by_copy: &[(usize, usize, usize)],
-    copy: usize,
-    from: usize,
-    to: usize,
-) -> bool {
-    touches(written, from, to)
-        && by_copy
-            .iter()
-            .any(|&(owner, a, b)| owner != copy && a < to && b > from)
+fn touches_other(written: &[(usize, usize)], by_copy: &ByCopy, copy: usize, from: usize, to: usize) -> bool {
+    touches(written, from, to) && by_copy.meeting(from, to).any(|(owner, _, _)| owner != copy)
 }
 
 /// `ranges` with `more`, in order, joined where they overlap or touch.
@@ -4822,11 +4809,84 @@ fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = 
     *ranges = out;
 }
 
+/// What flights in the air may write of title memory by host copy: `(owner,
+/// from, to)`, the owner a `Shadow` pointer or 0 for a read-back, joined per
+/// owner and in that order ([`join_copy_ranges`]; what the slice gives).
+/// The same ranges are kept in the order of where they begin, each with
+/// the highest end up to it, for the asks of which ranges meet a range
+/// ([`ByCopy::meeting`]): a search and a walk back over the ranges that can
+/// reach it, where a look at every range was made for each refresh, fill
+/// and copy a submission checks, and for each constant view of memory in
+/// the air on the recording threads.
+pub(crate) struct ByCopy {
+    per_owner: Vec<(usize, usize, usize)>,
+    /// (from, to, owner), in order.
+    by_start: Vec<(usize, usize, usize)>,
+    /// The highest `to` of `by_start` up to each.
+    reach: Vec<usize>,
+}
+
+impl ByCopy {
+    const fn new() -> Self {
+        ByCopy { per_owner: Vec::new(), by_start: Vec::new(), reach: Vec::new() }
+    }
+
+    fn clear(&mut self) {
+        self.per_owner.clear();
+        self.by_start.clear();
+        self.reach.clear();
+    }
+
+    /// `by_start` and `reach` from `per_owner`.
+    fn index(&mut self) {
+        self.by_start.clear();
+        self.by_start.extend(self.per_owner.iter().map(|&(owner, from, to)| (from, to, owner)));
+        self.by_start.sort_unstable();
+        self.reach.clear();
+        let mut high = 0;
+        for &(_, to, _) in &self.by_start {
+            high = high.max(to);
+            self.reach.push(high);
+        }
+    }
+
+    /// The ranges `(owner, from, to)` with `from < to_` and `to > from_`, as
+    /// `self.iter().filter(..)` gives them but in no set order: those that
+    /// begin before `to_`, walked back while one of them up to there can
+    /// still end past `from_`.
+    pub(crate) fn meeting(&self, from_: usize, to_: usize) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
+        let begun = self.by_start.partition_point(|r| r.0 < to_);
+        (0..begun)
+            .rev()
+            .take_while(move |&i| self.reach[i] > from_)
+            .map(move |i| self.by_start[i])
+            .filter(move |r| r.1 > from_)
+            .map(|(from, to, owner)| (owner, from, to))
+    }
+}
+
+impl Clone for ByCopy {
+    fn clone(&self) -> Self {
+        ByCopy { per_owner: self.per_owner.clone(), by_start: self.by_start.clone(), reach: self.reach.clone() }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.per_owner.clone_from(&source.per_owner);
+        self.by_start.clone_from(&source.by_start);
+        self.reach.clone_from(&source.reach);
+    }
+}
+
+impl std::ops::Deref for ByCopy {
+    type Target = [(usize, usize, usize)];
+    fn deref(&self) -> &Self::Target {
+        &self.per_owner
+    }
+}
+
 /// `(owner, from, to)` ranges joined per `owner` where they overlap or touch.
-fn join_copy_ranges(
-    ranges: &mut Vec<(usize, usize, usize)>,
-    more: impl IntoIterator<Item = (usize, usize, usize)>,
-) {
+fn join_copy_ranges(by_copy: &mut ByCopy, more: impl IntoIterator<Item = (usize, usize, usize)>) {
+    let ranges = &mut by_copy.per_owner;
     ranges.extend(more.into_iter().filter(|r| r.1 < r.2));
     ranges.sort_unstable();
     let mut out: Vec<(usize, usize, usize)> = Vec::with_capacity(ranges.len());
@@ -4837,6 +4897,7 @@ fn join_copy_ranges(
         }
     }
     *ranges = out;
+    by_copy.index();
 }
 
 /// Whether anything is in the air.
@@ -4873,7 +4934,7 @@ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
 /// (`Step::HostRead`, run-first ordering).
 fn blocked_by_steps<'a>(
     written: &[(usize, usize)],
-    by_copy: &[(usize, usize, usize)],
+    by_copy: &ByCopy,
     steps: impl IntoIterator<Item = &'a Step>,
 ) -> Option<(usize, Option<usize>)> {
     if written.is_empty() {
@@ -4934,7 +4995,7 @@ fn blocked_by_steps<'a>(
 /// counted for the frame line.
 fn blocked_by(
     written: &[(usize, usize)],
-    by_copy: &[(usize, usize, usize)],
+    by_copy: &ByCopy,
     runs: &[&HostList],
     count: bool,
 ) -> Option<usize> {
