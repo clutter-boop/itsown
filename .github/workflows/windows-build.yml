@@ -19,7 +19,19 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      # A plain clone of the branch being built: the repository uses SHA-256
+      # object names, which actions/checkout cannot fetch ("couldn't find
+      # remote ref <64 hex digits>").
+      - name: Check out (git clone)
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          git -c http.extraheader="AUTHORIZATION: basic $auth" clone --depth 1 --branch "$BRANCH" "https://github.com/$REPO" .
+          git log -1 --oneline
 
       - name: Rust (stable, as the launcher installs it)
         run: rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
