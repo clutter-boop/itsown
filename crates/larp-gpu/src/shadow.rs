@@ -1472,13 +1472,46 @@ pub(crate) fn window_use() -> [u64; 7] {
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
-    let gone: Vec<Arc<Shadow>> = {
+    // Every tenth sweep (some 10 s), a line at the level a release build
+    // logs: what the windows are and what holds them, for a slowdown over a
+    // long session.
+    static SWEEPS: AtomicU64 = AtomicU64::new(0);
+    let report = SWEEPS.fetch_add(1, Ordering::Relaxed) % 10 == 0;
+    let (gone, held): (Vec<Arc<Shadow>>, Option<[u64; 10]>) = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
         let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
         if map.is_empty() {
             return;
         }
+        // Counted before the removal: copies, bytes, bytes in the card's
+        // memory, held by more than the table (copies, bytes), viewed by a
+        // host slot (copies, bytes), not write-watched (copies, bytes), and
+        // the title memory under them (each byte once).
+        let held = report.then(|| {
+            let mut v = [0u64; 10];
+            for s in map.values() {
+                v[0] += 1;
+                v[1] += s.len;
+                if s.mapped {
+                    v[2] += s.len;
+                }
+                if Arc::strong_count(s) > 1 {
+                    v[3] += 1;
+                    v[4] += s.len;
+                }
+                if crate::host::references(&s.buffer) > 1 {
+                    v[5] += 1;
+                    v[6] += s.len;
+                }
+                if s.unwatched() {
+                    v[7] += 1;
+                    v[8] += s.len;
+                }
+            }
+            v[9] = cover(map.keys().copied());
+            v
+        });
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
         let idle: Vec<(u64, u64)> = map
             .iter()
@@ -1492,8 +1525,32 @@ pub(crate) fn let_go_idle() {
             })
             .map(|(key, _)| *key)
             .collect();
-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
+        (idle.into_iter().filter_map(|key| map.remove(&key)).collect(), held)
     };
+    if let Some(v) = held {
+        let mb = |bytes: u64| bytes >> 20;
+        let free = crate::host::available_physical_ram().map_or(0, |bytes| bytes >> 20);
+        let [split, split_parts, split_whole] = crate::watch::split_counts();
+        tracing::info!(
+            "windows of title memory: {} copies alive, {} MB ({} MB in the card's memory, over {} MB of title memory); \
+             held by more than the table: {} ({} MB); viewed by a host slot: {} ({} MB); not write-watched: {} ({} MB); \
+             let go this sweep: {}; PC memory free: {} MB; since the last line, write-watch askings answered part by \
+             part where reservations meet: {split} ({split_parts} parts asked, {} MB in parts copied whole)",
+            v[0],
+            mb(v[1]),
+            mb(v[2]),
+            mb(v[9]),
+            v[3],
+            mb(v[4]),
+            v[5],
+            mb(v[6]),
+            v[7],
+            mb(v[8]),
+            gone.len(),
+            free,
+            mb(split_whole)
+        );
+    }
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
         crate::host::trail(|| {

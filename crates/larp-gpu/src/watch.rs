@@ -360,7 +360,11 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
         count = 0;
         #[cfg(feature = "diagnostics")]
         let guarding = std::time::Instant::now();
-        let written = guard(first * PAGE, last * PAGE);
+        // Not view memory from its start: asked part by part where its
+        // reservations meet ([`writes_by_reservation`]) before it is given
+        // up as not watched.
+        let written = guard(first * PAGE, last * PAGE)
+            .or_else(|| (!view && split_on()).then(|| writes_by_reservation(j, first, last)).flatten());
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::GuardUs, guarding.elapsed().as_micros() as u64);
         written?
@@ -387,6 +391,119 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
             .map(|(&p, &w)| (p, w))
             .collect(),
     ))
+}
+
+/// Whether an asking the kernel does not answer whole, of memory that is
+/// not view memory from its start, is asked again part by part
+/// ([`writes_by_reservation`]): on, unless `LARP_WATCH_SPLIT=0`.
+fn split_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_WATCH_SPLIT").is_none_or(|v| v != "0"))
+}
+
+/// Since the last [`split_counts`]: askings answered part by part
+/// ([`writes_by_reservation`]), the parts of them the kernel or the guards
+/// answered, and the bytes of the parts neither could (counted written).
+static SPLIT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// [`SPLIT`], taken (for the windows' line, `crate::shadow::let_go_idle`).
+pub(crate) fn split_counts() -> [u64; 3] {
+    std::array::from_fn(|i| SPLIT[i].swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
+/// [`writes`] of pages `[first, last)` where the kernel refused the range
+/// whole and the guards refused it as not view memory: the written pages,
+/// the range asked part by part where its reservations meet.
+///
+/// The kernel answers an asking only inside one reservation, and each of
+/// the title's allocations is a reservation of its own (`larp-hle` xmem),
+/// so a 4 MiB window of memory outside buffers often spans two, or one and
+/// a hole. Refused whole, such a window was marked not watched for good
+/// (`crate::shadow`'s `update_free`): copied whole at every refresh, and
+/// the pass over the heap's buffer views refreshes every copy its slots
+/// read once a frame, while nothing lets those copies go.
+///
+/// Each part is asked alone: of a reservation, by the kernel, else (view
+/// memory) by the guards; a part neither answers, or with nothing reserved
+/// there, is counted written in whole, so it is copied at every refresh as
+/// the whole range was. `None` (the range given up as before) if the range
+/// lies in one reservation, or no part could be asked.
+fn writes_by_reservation(j: &mut Journal, first: usize, last: usize) -> Option<Vec<usize>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows_sys::Win32::System::Memory::{GetWriteWatch, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    const WRITE_WATCH_FLAG_RESET: u32 = 1;
+    let (start, end) = (first * PAGE, last * PAGE);
+    // The parts: (from, to, the reservation's base; 0 where nothing is
+    // reserved), the regions of one reservation joined.
+    let mut parts: Vec<(usize, usize, usize)> = Vec::new();
+    let mut at = start;
+    while at < end {
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        let n = crate::vmcalls::timed(
+            || unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) },
+            |_| crate::vmcalls::Vm::Query,
+        );
+        if n == 0 {
+            return None;
+        }
+        let next = (info.BaseAddress as usize).saturating_add(info.RegionSize).min(end);
+        if next <= at {
+            return None;
+        }
+        let base = info.AllocationBase as usize;
+        match parts.last_mut() {
+            Some(part) if part.2 == base => part.1 = next,
+            _ => parts.push((at, next, base)),
+        }
+        at = next;
+    }
+    if parts.len() < 2 {
+        return None;
+    }
+    let mut written = Vec::new();
+    let mut answered = 0u64;
+    for &(from, to, base) in &parts {
+        if base != 0 {
+            let mut count = (to - from).div_ceil(KERNEL_PAGE);
+            j.found.resize(count.max(j.found.len()), 0);
+            let mut granularity = 0;
+            // SAFETY: the answer buffer holds `count` entries.
+            let failed = crate::vmcalls::timed(
+                || unsafe {
+                    GetWriteWatch(
+                        WRITE_WATCH_FLAG_RESET,
+                        from as *const _,
+                        to - from,
+                        j.found.as_mut_ptr().cast(),
+                        &mut count,
+                        &mut granularity,
+                    )
+                },
+                |r| if *r == 0 { crate::vmcalls::Vm::Watch } else { crate::vmcalls::Vm::WatchFailed },
+            ) != 0;
+            if !failed {
+                answered += 1;
+                written.extend(j.found[..count].iter().map(|&address| address / PAGE));
+                continue;
+            }
+            if let Some(pages) = guard(from, to) {
+                answered += 1;
+                written.extend(pages);
+                continue;
+            }
+        }
+        // Neither: copied at every refresh, as the whole range was.
+        SPLIT[2].fetch_add((to - from) as u64, Relaxed);
+        written.extend(from / PAGE..to.div_ceil(PAGE));
+    }
+    if answered == 0 {
+        return None;
+    }
+    SPLIT[0].fetch_add(1, Relaxed);
+    SPLIT[1].fetch_add(answered, Relaxed);
+    Some(written)
 }
 
 /// Guarded blocks of view memory.

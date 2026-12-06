@@ -3609,6 +3609,9 @@ impl State {
         static WHOLE: std::sync::Mutex<Option<crate::host::FastMap<usize, u64>>> = std::sync::Mutex::new(None);
         let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
         let whole = whole.get_or_insert_with(Default::default);
+        // The copies refreshed whole by this pass and their bytes (for the
+        // line below).
+        let (mut whole_n, mut whole_bytes) = (0u64, 0u64);
         for (shadow, from, to) in &spans {
             if shadow.unwatched() {
                 // By the copy's number: a copy made where one let go was
@@ -3622,6 +3625,8 @@ impl State {
                         whole.insert(key, frame);
                     }
                 }
+                whole_n += 1;
+                whole_bytes += to - from;
             }
             shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
         }
@@ -3629,6 +3634,23 @@ impl State {
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
         HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        // Every 300th pass (some 10 s), what the pass made ready, at the
+        // level a release build logs: for a slowdown over a long session.
+        static PASSES_SEEN: AtomicU64 = AtomicU64::new(0);
+        if PASSES_SEEN.fetch_add(1, Ordering::Relaxed) % 300 == 0 {
+            tracing::info!(
+                "heap pass: {} slots looked at ({}); {} buffer views read {} host copies, refreshed over {} MB; {} of \
+                 the copies refreshed whole ({} MB); {} ms",
+                slots.len(),
+                if all { "every slot" } else { "those named since the last pass" },
+                views,
+                spans.len(),
+                bytes >> 20,
+                whole_n,
+                whole_bytes >> 20,
+                started.elapsed().as_millis()
+            );
+        }
         static LOGGED: AtomicU64 = AtomicU64::new(0);
         // The first pass and every growth of the set by half.
         let seen = LOGGED.load(Ordering::Relaxed);
