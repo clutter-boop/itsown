@@ -7,6 +7,12 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+# Built as victory.exe: launchers that run VIctory forks (Americas Launcher's
+# custom runners) look for target\release\victory.exe.
+[[bin]]
+name = "victory"
+path = "src/main.rs"
+
 [dependencies]
 larp-core.workspace = true
 larp-pe.workspace = true
