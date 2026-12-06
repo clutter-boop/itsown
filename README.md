@@ -52,7 +52,7 @@ Kits, else `dxc` on the path).
 
 ```powershell
 cargo build --release -p larp
-target\release\larp.exe run <game dir>\<the title's exe> --execute
+target\release\victory.exe run <game dir>\<the title's exe> --execute
 ```
 
 ## License
