@@ -36,9 +36,18 @@ pub(crate) struct HostHeap {
     /// the lock whether its making was tried ([`HostHeap::heap_view`]).
     heap_view: ([std::sync::atomic::AtomicU64; 2], Mutex<bool>),
     /// The record (view index and generation) each slot was last made from
-    /// ([`HostHeap::make_from`]). Its lock is held by every making from the
-    /// read of the record to the end of its judgement.
-    made: Mutex<Vec<u64>>,
+    /// ([`HostHeap::make_from`]), read and changed only under the slot's lock
+    /// ([`HostHeap::slot`]), which every making holds from the read of the
+    /// record to the end of its judgement.
+    made: Vec<std::sync::atomic::AtomicU64>,
+    /// The slots' locks, a slot's by its number ([`MADE_LOCKS`] of them).
+    /// What one guards is one slot's: its record's read and judgement, its
+    /// key in `made`, a write of its record by the layer (`apart`), and
+    /// its making null at a linger's end (`unmake_shown`). There was one
+    /// lock for every slot of the heap, held over the whole making with
+    /// the host's view creation in it: every thread that writes or makes a
+    /// view waited on every other.
+    made_locks: Vec<SlotLock>,
     /// The host resource each slot views, held while the slot does: shaders
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
@@ -82,6 +91,41 @@ pub(crate) struct HostHeap {
     /// (`crate::nullviews`; 0: it reads its texture, or is no such view).
     #[cfg(feature = "diagnostics")]
     null_why: Vec<std::sync::atomic::AtomicU8>,
+}
+
+/// How many locks the slots of a heap share ([`HostHeap::slot`]): enough that
+/// the title's threads and the recording threads making slots apart seldom
+/// meet in one.
+const MADE_LOCKS: usize = 256;
+
+/// A lock of slots, alone on its line of memory.
+#[derive(Default)]
+#[repr(align(64))]
+struct SlotLock(Mutex<()>);
+
+/// A slot's lock held, with its key in `made` ([`HostHeap::slot`]); the key
+/// is read and written only while the lock is.
+struct Making<'a> {
+    _lock: std::sync::MutexGuard<'a, ()>,
+    key: Option<&'a std::sync::atomic::AtomicU64>,
+}
+
+impl Making<'_> {
+    /// The slot's key (0 for a slot past the title's).
+    fn get(&self) -> u64 {
+        self.key.map_or(0, |k| k.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    fn set(&self, key: u64) {
+        if let Some(k) = self.key {
+            k.store(key, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// The slot's key, 0 from now on.
+    fn take(&self) -> u64 {
+        self.key.map_or(0, |k| k.swap(0, std::sync::atomic::Ordering::Relaxed))
+    }
 }
 
 /// The key in `made` of a slot that shows a view made from its record while
@@ -454,7 +498,8 @@ impl HostHeap {
             dynamic_base,
             sampler,
             heap_view: Default::default(),
-            made: Mutex::new(vec![0; count as usize]),
+            made: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+            made_locks: (0..MADE_LOCKS).map(|_| SlotLock::default()).collect(),
             kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
@@ -1098,7 +1143,7 @@ impl HostHeap {
     /// then: the decision and the null are one step to every making.
     pub(crate) fn unmake_shown(&self, index: u32, handle: u64, texture: &ID3D12Resource) -> bool {
         use windows::core::Interface;
-        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        let made = self.slot(index);
         let shows = self.kept.get(index as usize).is_some_and(|k| {
             k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|kept| kept.as_raw() == texture.as_raw())
         });
@@ -1115,7 +1160,7 @@ impl HostHeap {
             let [tag, i, generation] = super::read_record::<3>(handle);
             crate::texevents::nulled_naming((tag == VIEW_TAG).then(|| view_at(i, generation)).flatten().as_ref());
         }
-        self.unmake(&mut made, index);
+        self.unmake(&made, index);
         true
     }
 
@@ -1124,28 +1169,46 @@ impl HostHeap {
         self.kept.get(index as usize).is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some())
     }
 
-    /// Runs `f`, a write of a slot's record, under the lock every making
-    /// holds over its read of the record and its judgement
-    /// (`super::event_record`).
-    pub(crate) fn apart<R>(&self, f: impl FnOnce() -> R) -> R {
-        let _made = match self.made.try_lock() {
+    /// Runs `f`, a write of slot `index`'s record, under the lock every
+    /// making of the slot holds over its read of the record and its
+    /// judgement (`super::event_record`).
+    pub(crate) fn apart<R>(&self, index: u32, f: impl FnOnce() -> R) -> R {
+        let lock = &self.made_locks[index as usize % MADE_LOCKS].0;
+        let _made = match lock.try_lock() {
             Ok(made) => made,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => {
                 #[cfg(feature = "diagnostics")]
                 super::RECORDS[super::EVENT_WRITES_WAITED].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.made.lock().unwrap_or_else(|e| e.into_inner())
+                lock.lock().unwrap_or_else(|e| e.into_inner())
             }
         };
         f()
     }
 
+    /// Slot `index`'s lock, held, with its key ([`Making`]).
+    fn slot(&self, index: u32) -> Making<'_> {
+        Making {
+            _lock: self.made_locks[index as usize % MADE_LOCKS].0.lock().unwrap_or_else(|e| e.into_inner()),
+            key: self.made.get(index as usize),
+        }
+    }
+
+    /// [`HostHeap::slot`], if no other thread holds the lock.
+    #[cfg(feature = "diagnostics")]
+    fn try_slot(&self, index: u32) -> Option<Making<'_>> {
+        let lock = match self.made_locks[index as usize % MADE_LOCKS].0.try_lock() {
+            Ok(lock) => lock,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        Some(Making { _lock: lock, key: self.made.get(index as usize) })
+    }
+
     /// Makes host slot `index` null again, as it is before its view is
     /// made: a null view of the kind it held.
-    fn unmake(&self, made: &mut [u64], index: u32) {
-        let Some(key) = made.get_mut(index as usize).map(std::mem::take) else {
-            return;
-        };
+    fn unmake(&self, made: &Making, index: u32) {
+        let key = made.take();
         if key == 0 {
             return;
         }
@@ -1558,20 +1621,20 @@ impl HostHeap {
             return None;
         }
         #[cfg(not(feature = "diagnostics"))]
-        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        let made = self.slot(index);
         // For a draw, the wait is timed only when another thread holds
         // the lock.
         #[cfg(feature = "diagnostics")]
-        let mut made = {
+        let made = {
             let free = if for_draw {
                 drawstat::add(drawstat::LOOKED, 1);
-                self.made.try_lock().ok()
+                self.try_slot(index)
             } else {
                 None
             };
             free.unwrap_or_else(|| {
                 let _blocked = for_draw.then(|| drawstat::span(drawstat::LOCK_WAITS, drawstat::LOCK_T));
-                self.made.lock().unwrap_or_else(|e| e.into_inner())
+                self.slot(index)
             })
         };
         let [tag, i, generation] = super::read_record::<3>(handle);
@@ -1585,17 +1648,17 @@ impl HostHeap {
         // by `crate::slotfree`). Asked only of a making that would change
         // the slot.
         let current = if view.is_some() { key } else { 0 };
-        if (again || made[index as usize] != current) && crate::texevents::freed_held(handle, view.as_ref(), for_draw) {
+        if (again || made.get() != current) && crate::texevents::freed_held(handle, view.as_ref(), for_draw) {
             return view;
         }
         let Some(view) = view else {
             // Not a view of ours (never written, or of a resource the
             // title released): nothing to read.
-            if made[index as usize] != 0 {
+            if made.get() != 0 {
                 #[cfg(feature = "diagnostics")]
                 {
                     let buffer = self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index);
-                    let was = made[index as usize];
+                    let was = made.get();
                     let what = || match view_at(was as u32, (was >> 32) as u32) {
                         _ if was == REMADE_AWAY => "a record that named another texture since".to_string(),
                         // The title makes views of no resource (null views): nothing to describe.
@@ -1665,7 +1728,7 @@ impl HostHeap {
                         });
                     }
                 }
-                made[index as usize] = 0;
+                made.set(0);
                 self.make_null(index);
                 self.note_buffer(index, None);
                 crate::texevents::not_shown(handle);
@@ -1679,7 +1742,7 @@ impl HostHeap {
             }
             return None;
         };
-        if !again && made[index as usize] == key {
+        if !again && made.get() == key {
             // The title wrote back the view the slot shows: a hold of the
             // slot for another record is over.
             if !for_draw {
@@ -1702,8 +1765,8 @@ impl HostHeap {
                         // made of from this record, which names another
                         // texture now; the making that ends the hold makes
                         // it ([`REMADE_AWAY`]).
-                        if again && made[index as usize] == key {
-                            made[index as usize] = REMADE_AWAY;
+                        if again && made.get() == key {
+                            made.set(REMADE_AWAY);
                             #[cfg(feature = "diagnostics")]
                             super::RECORDS[super::REMADE_KEPT].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
@@ -1718,7 +1781,7 @@ impl HostHeap {
                 // is over. (A buffer view in a slot made from nothing, as
                 // buffer views written are, showed no texture: the registry
                 // is not asked.)
-                if view.is_buffer() && made[index as usize] == 0 {
+                if view.is_buffer() && made.get() == 0 {
                     crate::texevents::not_held(handle);
                 } else {
                     crate::texevents::not_shown(handle);
@@ -1763,7 +1826,7 @@ impl HostHeap {
                 }
             }
             let later = !for_draw && (view.is_buffer() || waiting.is_some());
-            made[index as usize] = if later { 0 } else { key };
+            made.set(if later { 0 } else { key });
             #[cfg(feature = "diagnostics")]
             let _making = for_draw.then(|| {
                 drawstat::add(drawstat::MADE_BUFFERS, u64::from(view.is_buffer()));
@@ -1796,7 +1859,7 @@ impl HostHeap {
                     // the same words, makes it. (Or the texture could not
                     // be shown.) It shows nothing of the registry.
                     (None, _) => {
-                        made[index as usize] = 0;
+                        made.set(0);
                         crate::texevents::unshown(handle);
                     }
                     (Some(_), Some(m)) => crate::texevents::slot_made(m),
@@ -1845,7 +1908,10 @@ impl HostHeap {
     /// a slot never made or left null.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn describe_slot(&self, index: u32) -> Option<String> {
-        let key = *self.made.lock().unwrap_or_else(|e| e.into_inner()).get(index as usize)?;
+        if index as usize >= self.made.len() {
+            return None;
+        }
+        let key = self.slot(index).get();
         if key == 0 {
             return Some("null".into());
         }
@@ -1881,7 +1947,7 @@ impl HostHeap {
         if self.sampler || index >= self.count || (end != 0 && index >= end) {
             return (0, 0, 0, 4);
         }
-        let made = self.made.lock().unwrap_or_else(|e| e.into_inner()).get(index as usize).copied().unwrap_or(0);
+        let made = self.slot(index).get();
         let kept = self
             .kept
             .get(index as usize)
@@ -1924,7 +1990,7 @@ impl HostHeap {
                 self.count
             );
         }
-        let made = self.made.lock().unwrap_or_else(|e| e.into_inner()).get(index as usize).copied().unwrap_or(0);
+        let made = self.slot(index).get();
         let kept = self.kept.get(index as usize).and_then(|k| k.lock().unwrap_or_else(|e| e.into_inner()).clone());
         let mut text = String::new();
         match &kept {
