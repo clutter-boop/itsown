@@ -700,6 +700,32 @@ pub(crate) fn changes_in(after: u64, upto: u64) -> Option<Vec<(u64, u64)>> {
     Some(log.iter().rev().skip_while(|c| c.0 > upto).take_while(|c| c.0 > after).map(|c| (c.1, c.2)).collect())
 }
 
+/// The changes told with counts in `(after, upto]`, as (start, end),
+/// copied into `into` (with `upto` a count read by [`seq`]: those an answer
+/// found at count `after` does not show): how many. `None` when there are
+/// more than `into` holds, when the log no longer has them all, or when
+/// another thread holds the log: the caller then takes every answer it
+/// keeps as moved, as it would without the log. It allocates nothing and
+/// waits for no one: the recording threads ask it as the count moves.
+pub(crate) fn changes_into(after: u64, upto: u64, into: &mut [(u64, u64)]) -> Option<usize> {
+    if upto <= after {
+        return Some(0);
+    }
+    // Each change has a count of its own, given in order under the log's
+    // lock: as many changes as counts.
+    let n = usize::try_from(upto - after).ok().filter(|&n| n <= into.len())?;
+    let log = CHANGES.try_lock().ok()?;
+    if log.front().is_none_or(|c| c.0 > after + 1) {
+        return None;
+    }
+    let mut k = 0;
+    for c in log.iter().rev().skip_while(|c| c.0 > upto).take_while(|c| c.0 > after) {
+        *into.get_mut(k)? = (c.1, c.2);
+        k += 1;
+    }
+    (k == n).then_some(k)
+}
+
 /// A buffer view's host copy as `super::host::buffer_copy` resolved it: the
 /// copy, and the title range (address, bytes) the view reads there.
 pub(crate) type Resolved = (Arc<crate::shadow::Shadow>, u64, u64);

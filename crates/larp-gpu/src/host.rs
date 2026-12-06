@@ -12138,6 +12138,13 @@ impl Meter {
             crate::tableslots::line(frames);
         }
         // Passes over the heap's buffer views for shaders that pick them by index.
+        // Changes of what host copies answer for (with texture events), as
+        // told to the views and draw states that keep answers.
+        let told = {
+            static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let now = crate::descriptor::stage::seq();
+            now.saturating_sub(LAST.swap(now, Ordering::Relaxed)) as f64 / frames
+        };
         let picked = crate::draw::HEAP_BUFFER_PASSES.swap(0, Ordering::Relaxed) as f64 / frames;
         let picked_ms =
             crate::draw::HEAP_BUFFER_MICROS.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames;
@@ -12261,7 +12268,8 @@ impl Meter {
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
                  on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
-                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
+                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions; \
+                 {told:.0} host-copy changes told",
                 making = crate::pipeline::making(),
             );
             crate::cardzones::report();
