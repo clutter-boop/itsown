@@ -68,6 +68,10 @@ pub(crate) struct Shadow {
     copied: Mutex<Vec<u64>>,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
+    /// For a copy marked not watched because an asking failed (not one made
+    /// so by design): when ([`crate::host::now_ms`]) it is asked again
+    /// ([`Shadow::retry_due`]); 0: never.
+    retry_at: AtomicU64,
     /// Ranges shaders of a submission not yet copied back may be writing:
     /// title memory there is older than the copy.
     pending: Mutex<Pending>,
@@ -726,6 +730,21 @@ fn give_back(v: Vec<u8>) {
 }
 
 const NOT_WATCHED: u8 = 2;
+
+/// How long a copy marked not watched because its asking failed waits
+/// before it is asked again ([`Shadow::retry_due`]), in milliseconds:
+/// `LARP_UNWATCHED_RETRY_MS`, 5,000 by default; 0 never asks again (a
+/// failed asking is then final, as it was).
+fn retry_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("LARP_UNWATCHED_RETRY_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(5_000)
+    })
+}
+
+/// Since the last windows' line ([`let_go_idle`]): copies asked again after
+/// a failed asking, and of them those the asking answered (watched again).
+static RETRIES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 // Fixed-size equality compiles to two SIMD comparisons on Windows x64.
 // Only the first or last unequal chunk needs a byte-wise search.
@@ -1531,11 +1550,13 @@ pub(crate) fn let_go_idle() {
         let mb = |bytes: u64| bytes >> 20;
         let free = crate::host::available_physical_ram().map_or(0, |bytes| bytes >> 20);
         let [split, split_parts, split_whole] = crate::watch::split_counts();
+        let [retried, rewatched] = std::array::from_fn(|i| RETRIES[i].swap(0, Ordering::Relaxed));
         tracing::info!(
             "windows of title memory: {} copies alive, {} MB ({} MB in the card's memory, over {} MB of title memory); \
              held by more than the table: {} ({} MB); viewed by a host slot: {} ({} MB); not write-watched: {} ({} MB); \
              let go this sweep: {}; PC memory free: {} MB; since the last line, write-watch askings answered part by \
-             part where reservations meet: {split} ({split_parts} parts asked, {} MB in parts copied whole)",
+             part where reservations meet: {split} ({split_parts} parts asked, {} MB in parts copied whole); copies \
+             asked again after a failed asking: {retried}, of them watched again: {rewatched}",
             v[0],
             mb(v[1]),
             mb(v[2]),
@@ -1636,6 +1657,49 @@ impl Shadow {
     /// every refresh then copies its whole range.
     pub(crate) fn unwatched(&self) -> bool {
         self.watched.load(Ordering::Relaxed) == NOT_WATCHED
+    }
+
+    /// Whether a copy marked not watched because its asking failed is to be
+    /// asked again now: [`retry_ms`] have passed since. A failure that does
+    /// not last (memory being remapped as the title streams, a reservation
+    /// made since) then does not copy it whole at every refresh for the rest
+    /// of the run. The next time is set here, so one caller asks. A copy
+    /// made not watched by design has no time set and is never asked.
+    fn retry_due(&self) -> bool {
+        let at = self.retry_at.load(Ordering::Relaxed);
+        if at == 0 {
+            return false;
+        }
+        let now = crate::host::now_ms();
+        let due = now >= at
+            && self
+                .retry_at
+                .compare_exchange(at, now + retry_ms(), Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok();
+        if due {
+            RETRIES[0].fetch_add(1, Ordering::Relaxed);
+        }
+        due
+    }
+
+    /// An asking failed: the copy is not watched, and asked again after
+    /// [`retry_ms`] (never when it is 0).
+    fn asking_failed(&self) {
+        self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+        let wait = retry_ms();
+        if wait > 0 {
+            self.retry_at.store(crate::host::now_ms() + wait, Ordering::Relaxed);
+        }
+    }
+
+    /// An asking answered: watched, and if it was asked again after a failed
+    /// one, no more retries.
+    fn asking_answered(&self, retrying: bool) {
+        self.watched.store(1, Ordering::Relaxed);
+        if retrying {
+            self.retry_at.store(0, Ordering::Relaxed);
+            RETRIES[1].fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// The copy's own number (see the field).
@@ -1798,6 +1862,7 @@ impl Shadow {
             len,
             copied: Mutex::new(vec![0; pages as usize]),
             watched: AtomicU8::new(0),
+            retry_at: AtomicU64::new(0),
             pending: Mutex::default(),
             flights: Mutex::default(),
             before: Mutex::default(),
@@ -2737,11 +2802,13 @@ impl Shadow {
             let group: Vec<(usize, usize)> = pieces[i..k].iter().map(|&(a, b, _)| (a, b)).collect();
             i = k;
             let (first, last) = (group[0].0, group[group.len() - 1].1);
-            if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
+            // Not watched since a failed asking: asked again now and then.
+            let retrying = self.watched.load(Ordering::Relaxed) == NOT_WATCHED;
+            if !retrying || self.retry_due() {
                 #[cfg(feature = "diagnostics")]
                 let asking = std::time::Instant::now();
                 if let Some((now, written)) = crate::watch::writes(first, last) {
-                    self.watched.store(1, Ordering::Relaxed);
+                    self.asking_answered(retrying);
                     #[cfg(feature = "diagnostics")]
                     {
                         crate::watch::observe(first, last);
@@ -2760,7 +2827,7 @@ impl Shadow {
                     bytes += copied;
                     continue;
                 }
-                self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+                self.asking_failed();
             }
             // Not watched (or nothing asked): copied whole.
             bytes += group.iter().map(|&(a, b)| self.update_free(a, b)).sum::<usize>();
@@ -2825,11 +2892,13 @@ impl Shadow {
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
-        if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
+        // Not watched since a failed asking: asked again now and then.
+        let retrying = self.watched.load(Ordering::Relaxed) == NOT_WATCHED;
+        if !retrying || self.retry_due() {
             #[cfg(feature = "diagnostics")]
             let asking = std::time::Instant::now();
             if let Some((now, written)) = crate::watch::writes(from, to) {
-                self.watched.store(1, Ordering::Relaxed);
+                self.asking_answered(retrying);
                 #[cfg(feature = "diagnostics")]
                 {
                     crate::watch::observe(from, to);
@@ -2846,7 +2915,7 @@ impl Shadow {
                 }
                 return copied;
             }
-            self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+            self.asking_failed();
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
