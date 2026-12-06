@@ -829,6 +829,33 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     true
 }
 
+/// The decoding thread's priority, set on it at its start. On the console
+/// the decoder is hardware and is never late; here it was a thread of
+/// ordinary priority among the layer's own (recording, the submission's
+/// refreshes), and as their work grew and the frame rate fell it waited
+/// behind them, the rings ran dry and the sound broke up. Its work is
+/// bounded: a pass decodes one block per voice at most, then it rests
+/// 2 ms. Time-critical, as an audio thread is, unless
+/// `LARP_XMA_PRIORITY` says `highest` or `normal`.
+fn decoder_priority() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_TIME_CRITICAL,
+    };
+    let asked = std::env::var("LARP_XMA_PRIORITY").unwrap_or_default();
+    let (name, priority) = match asked.trim() {
+        "normal" => return,
+        "highest" => ("highest", THREAD_PRIORITY_HIGHEST),
+        _ => ("time-critical", THREAD_PRIORITY_TIME_CRITICAL),
+    };
+    // SAFETY: a plain call on this thread's own pseudo handle.
+    let set = unsafe { SetThreadPriority(GetCurrentThread(), priority) } != 0;
+    if set {
+        tracing::info!("XMA decoder: thread priority {name} (LARP_XMA_PRIORITY=normal for an ordinary one)");
+    } else {
+        tracing::warn!("XMA decoder: thread priority {name} could not be set; it stays ordinary");
+    }
+}
+
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from.
 fn wake_decoder() {
@@ -838,6 +865,7 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("larp XMA decoder".into())
                 .spawn(|| {
+                    decoder_priority();
                     #[cfg(feature = "diagnostics")]
                     larp_gpu::on_report(count::report);
                     let mut busy = Vec::new();
