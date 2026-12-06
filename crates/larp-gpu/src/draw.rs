@@ -3609,9 +3609,14 @@ impl State {
         static WHOLE: std::sync::Mutex<Option<crate::host::FastMap<usize, u64>>> = std::sync::Mutex::new(None);
         let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
         let whole = whole.get_or_insert_with(Default::default);
-        // The copies refreshed whole by this pass and their bytes (for the
-        // line below).
+        // The copies refreshed whole by this pass and their bytes, and those
+        // only held (for the line below). A copy whose card buffer is the
+        // layer's own (`Shadow::only_held`: memory the GPU owns, pieces, a
+        // buffer object's copy, the fed heap) is never asked about by
+        // design, so it counts as not watched, but its refresh copies
+        // nothing: the list only holds it.
         let (mut whole_n, mut whole_bytes) = (0u64, 0u64);
+        let (mut held_n, mut held_bytes) = (0u64, 0u64);
         for (shadow, from, to) in &spans {
             if shadow.unwatched() {
                 // By the copy's number: a copy made where one let go was
@@ -3625,8 +3630,13 @@ impl State {
                         whole.insert(key, frame);
                     }
                 }
-                whole_n += 1;
-                whole_bytes += to - from;
+                if shadow.only_held() {
+                    held_n += 1;
+                    held_bytes += to - from;
+                } else {
+                    whole_n += 1;
+                    whole_bytes += to - from;
+                }
             }
             shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
         }
@@ -3640,7 +3650,7 @@ impl State {
         if PASSES_SEEN.fetch_add(1, Ordering::Relaxed) % 300 == 0 {
             tracing::info!(
                 "heap pass: {} slots looked at ({}); {} buffer views read {} host copies, refreshed over {} MB; {} of \
-                 the copies refreshed whole ({} MB); {} ms",
+                 the copies refreshed whole ({} MB); {} only held, the card's own, nothing copied ({} MB); {} ms",
                 slots.len(),
                 if all { "every slot" } else { "those named since the last pass" },
                 views,
@@ -3648,6 +3658,8 @@ impl State {
                 bytes >> 20,
                 whole_n,
                 whole_bytes >> 20,
+                held_n,
+                held_bytes >> 20,
                 started.elapsed().as_millis()
             );
         }

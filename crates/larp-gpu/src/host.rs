@@ -459,6 +459,57 @@ fn sweep() {
     }
     crate::pipeline::save_lists_soon();
     crate::shadow::let_go_idle();
+    log_memory();
+}
+
+/// Every tenth sweep (some 10 s), a line at the level a release build logs:
+/// this process's memory, the PC's and the card's, for memory that fills
+/// over a long session. A layer that leaks shows this process growing
+/// where the title's streaming would level off; the card's memory spilling
+/// into the PC's shows as "moved to the PC's memory", which the PC's free
+/// memory then pays for.
+fn log_memory() {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    static SWEEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if SWEEPS.fetch_add(1, Ordering::Relaxed) % 10 != 0 {
+        return;
+    }
+    let mb = |bytes: u64| bytes >> 20;
+    let mut p = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+    // SAFETY: our own process and a sized structure.
+    let process = (unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut p, p.cb) } != 0).then(|| {
+        format!(
+            "{} MB committed (private), {} MB of it in physical memory, peak {} MB",
+            mb(p.PagefileUsage as u64),
+            mb(p.WorkingSetSize as u64),
+            mb(p.PeakPagefileUsage as u64)
+        )
+    });
+    // SAFETY: plain data the call fills in.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a sized structure.
+    let pc = (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then(|| {
+        format!(
+            "{} MB free of {} MB, {} MB committed of a limit of {} MB",
+            mb(m.ullAvailPhys),
+            mb(m.ullTotalPhys),
+            mb(m.ullTotalPageFile.saturating_sub(m.ullAvailPageFile)),
+            mb(m.ullTotalPageFile)
+        )
+    });
+    let card = host().and_then(Host::video_memory).map(|[budget, used, _, shared]| {
+        format!("{} MB in use of a budget of {} MB, {} MB moved to the PC's memory", mb(used), mb(budget), mb(shared))
+    });
+    let none = || "not known".to_owned();
+    tracing::info!(
+        "memory: this process: {}; the PC: {}; the card, for this process: {}",
+        process.unwrap_or_else(none),
+        pc.unwrap_or_else(none),
+        card.unwrap_or_else(none)
+    );
 }
 
 /// The number of the last submission finished (waited for, or landed).
