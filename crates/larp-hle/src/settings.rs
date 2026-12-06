@@ -589,11 +589,17 @@ pub unsafe fn applying(block: *mut u8) {
     let first = !s.applied;
     s.applied = true;
     let mut ours = Vec::new();
+    // The frame-rate cap as the block came and as it goes on (for the line
+    // below).
+    let mut rate = None;
     for o in &mut s.opts {
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
+        if o.def.key == "frame_rate" {
+            rate = Some((was, o.written().unwrap_or(was)));
+        }
         match o.written() {
             None => o.title = Some(was),
             Some(v) => {
@@ -620,6 +626,21 @@ pub unsafe fn applying(block: *mut u8) {
     }
     // SAFETY: the caller's block, writable.
     unsafe { ui_layout(block, first) };
+    // Each apply whose cap is not the last one's: with the frame interval's
+    // lines (the title's asks), the order in which a cap changed in the
+    // menu reaches the interval. (A change made in the menu was seen to
+    // reach it one change late.)
+    static LAST_RATE: std::sync::Mutex<Option<f64>> = std::sync::Mutex::new(None);
+    if let Some((came, goes)) = rate {
+        let mut last = LAST_RATE.lock().unwrap_or_else(|e| e.into_inner());
+        if *last != Some(goes) {
+            *last = Some(goes);
+            println!(
+                "settings       the title applies a settings block with a frame-rate cap of {goes} ({}; it came with {came})",
+                thread()
+            );
+        }
+    }
     if first {
         println!(
             "settings       the title's first settings apply: {}",
@@ -771,6 +792,8 @@ pub unsafe fn asking(manager: usize) {
         }
     }
     QUEUED.store(false, Ordering::Release);
+    // Where the frame-rate cap lies in a block (for the line below).
+    let rate_target = s.opts.iter().find(|o| o.def.key == "frame_rate").map(|o| o.def.target);
     drop(guard);
     if given.is_empty() {
         return;
@@ -786,9 +809,15 @@ pub unsafe fn asking(manager: usize) {
     };
     #[cfg(feature = "diagnostics")]
     count::given(changed & 1 != 0);
+    // The cap in the manager's current block after the set: whether the
+    // set changed it at once or left it to the update.
+    // SAFETY: the manager's current block (the table's offset), read on
+    // the thread that alone writes it.
+    let current_rate = rate_target.and_then(|t| unsafe { get((manager + m.current_at) as *const u8, t) });
     println!(
-        "settings       given at once to the title's settings manager ({}): {}{}",
+        "settings       given at once to the title's settings manager ({}{}): {}{}",
         thread(),
+        current_rate.map_or_else(String::new, |r| format!("; its current block's cap {r}")),
         given.join(", "),
         if changed & 1 != 0 {
             ""

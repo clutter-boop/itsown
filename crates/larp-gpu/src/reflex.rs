@@ -397,7 +397,7 @@ pub fn tick_begin() {
     let Some(api) = api() else { return };
     // Numbered first: Streamline's sleep is for the frame about to begin.
     let frame = number();
-    {
+    if sleeps() {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
         let slept_ok = match api {
@@ -415,6 +415,23 @@ pub fn tick_begin() {
     }
     TICK.store(frame, Relaxed);
     mark(api, frame, Kind::SimulationStart);
+}
+
+/// Whether [`tick_begin`] gives the driver its sleep: yes, unless
+/// `LARP_REFLEX_SLEEP=0`, which keeps every marker and skips the sleep,
+/// for a run that compares the frame rate with and without it (a Tracy
+/// capture had the sleep at 13 ms a frame on average). With frame
+/// generation Streamline still has its markers; whether its pacing holds
+/// up without the sleep is what such a run shows.
+fn sleeps() -> bool {
+    static SLEEPS_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SLEEPS_ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_REFLEX_SLEEP").is_none_or(|v| v != "0");
+        if !on {
+            tracing::info!("Reflex: the driver's sleep before the game tick is skipped (LARP_REFLEX_SLEEP=0); markers as ever");
+        }
+        on
+    })
 }
 
 /// The game tick [`tick_begin`] opened has returned.
