@@ -760,7 +760,10 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
     coherent(base, len, protect);
     committed_heap(base, len, kind, flags, protect);
     let mut regions = REGIONS.write().unwrap_or_else(|e| e.into_inner());
+    // Whether it carries the execute-read label, now or before this call.
+    let mut labelled = protect & GPU_EXECUTE_READ != 0;
     if let Some(r) = regions.iter_mut().find(|r| r.base == base && r.len == len) {
+        labelled |= r.protect & GPU_EXECUTE_READ != 0;
         (r.kind, r.flags, r.protect) = (kind, flags, protect);
     } else {
         regions.push(Region {
@@ -774,7 +777,7 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
     }
     // Under the regions' lock: the spans are never older than a change
     // another thread has seen made.
-    exec_spans_changed(&regions);
+    exec_spans_after(&regions, base, len, labelled);
 }
 
 fn smallest(regions: &[Region], at: usize) -> Option<&Region> {
@@ -816,8 +819,8 @@ fn count(from: usize, to: usize, event: Count, bytes: Count) {
 /// memory.
 const GPU_EXECUTE_READ: u32 = 0x8000;
 
-/// What [`in_execute_read`] answers, made again from [`REGIONS`] at each
-/// change of them (`reserved`). Title memory is cut at every border of a
+/// What [`in_execute_read`] answers, made again at each change of
+/// [`REGIONS`] that can alter it ([`exec_spans_after`]). Title memory is cut at every border of a
 /// reservation; within one piece every address has the same smallest
 /// holder (by length, the first in [`REGIONS`] on a tie, as [`smallest`]
 /// finds it). Kept for each piece whose holder is labelled GPU
@@ -847,39 +850,98 @@ thread_local! {
         std::cell::RefCell::new((0, std::sync::Arc::new(Vec::new())));
 }
 
-/// [`EXEC_SPANS`] made again from `regions`, then [`EXEC_GENERATION`]
-/// moved. Called with the regions' lock held.
-fn exec_spans_changed(regions: &[Region]) {
-    let spans = std::sync::Arc::new(exec_spans(regions));
+/// The extents `[base, end)` of the reservations labelled GPU execute-read,
+/// as of the last change that touched one ([`exec_spans_after`]). Changed
+/// only with the regions' write lock held.
+static EXEC_EXTENTS: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+
+/// After the reservation `[base, base + len)` was told (`labelled`: it
+/// carries the execute-read label now or did before): [`EXEC_SPANS`] made
+/// again and [`EXEC_GENERATION`] moved, if the change can alter them.
+/// Called with the regions' lock held.
+///
+/// Only a reservation that meets one labelled execute-read can: the spans
+/// lie inside labelled ones, a piece there is cut only at the borders of
+/// reservations that meet it, its holder holds its addresses, and a limit
+/// below the holder's end is the start of a reservation inside the holder.
+/// The title's other reservations (nearly all of them, and most of those it
+/// makes while it streams) change nothing and cost one look at the
+/// extents. A change that can is made from the reservations that meet the
+/// extents alone, in their order in [`REGIONS`] (the tie rule), in
+/// O(m log m). Made again from every reservation at each change, as
+/// before, a call cost O(n^2) with the write lock held: 18 ms at 5,000
+/// reservations, 275 ms at 20,000, on the title's own thread in its
+/// `XMemVirtualAlloc`, with every reader of the reservations waiting.
+fn exec_spans_after(regions: &[Region], base: usize, len: usize, labelled: bool) {
+    let mut extents = EXEC_EXTENTS.lock().unwrap_or_else(|e| e.into_inner());
+    let end = base.saturating_add(len);
+    if !labelled && !extents.iter().any(|&(b, e)| base < e && b < end) {
+        return;
+    }
+    *extents = regions
+        .iter()
+        .filter(|r| r.protect & GPU_EXECUTE_READ != 0)
+        .map(|r| (r.base, r.base + r.len))
+        .collect();
+    let near: Vec<(usize, usize, u32)> = regions
+        .iter()
+        .filter(|r| extents.iter().any(|&(b, e)| r.base < e && b < r.base + r.len))
+        .map(|r| (r.base, r.len, r.protect))
+        .collect();
+    drop(extents);
+    let spans = std::sync::Arc::new(exec_spans(&near));
     *EXEC_SPANS.write().unwrap_or_else(|e| e.into_inner()) = Some(spans);
     EXEC_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
-/// [`EXEC_SPANS`]' pieces for `regions`.
-fn exec_spans(regions: &[Region]) -> Vec<(usize, usize, usize)> {
-    let mut borders: Vec<usize> = regions.iter().flat_map(|r| [r.base, r.base + r.len]).collect();
+/// [`EXEC_SPANS`]' pieces for `regions` (`(base, len, protect)`, in their
+/// order in [`REGIONS`]). One pass over the borders in order, with the
+/// reservations holding the current piece kept by `(len, place)`: the
+/// first of them is the piece's holder as [`smallest`] finds it (the
+/// shortest, the first on a tie).
+fn exec_spans(regions: &[(usize, usize, u32)]) -> Vec<(usize, usize, usize)> {
+    let mut borders: Vec<usize> = regions.iter().flat_map(|&(b, l, _)| [b, b + l]).collect();
     borders.sort_unstable();
     borders.dedup();
+    let mut starts: Vec<(usize, usize)> = regions.iter().enumerate().map(|(i, &(b, _, _))| (b, i)).collect();
+    starts.sort_unstable();
+    let mut ends: Vec<(usize, usize)> = regions.iter().enumerate().map(|(i, &(b, l, _))| (b + l, i)).collect();
+    ends.sort_unstable();
+    let mut holding = std::collections::BTreeSet::new();
+    let (mut s, mut e) = (0, 0);
     let mut spans = Vec::new();
     for pair in borders.windows(2) {
         let (start, end) = (pair[0], pair[1]);
-        // The piece's smallest holder, as `smallest` finds it for any
-        // address of the piece (no border lies inside it).
-        let Some(holder) = smallest(regions, start) else {
+        // The reservations that hold `start`: begun at or before it, not
+        // ended at or before it.
+        while e < ends.len() && ends[e].0 <= start {
+            holding.remove(&(regions[ends[e].1].1, ends[e].1));
+            e += 1;
+        }
+        while s < starts.len() && starts[s].0 <= start {
+            holding.insert((regions[starts[s].1].1, starts[s].1));
+            s += 1;
+        }
+        let Some(&(holder_len, holder)) = holding.first() else {
             continue;
         };
-        if holder.protect & GPU_EXECUTE_READ == 0 {
+        let (holder_base, _, protect) = regions[holder];
+        if protect & GPU_EXECUTE_READ == 0 {
             continue;
         }
-        // A smaller reservation beginning past an address of the piece
-        // begins at the piece's end or later (a border).
-        let limit = regions
-            .iter()
-            .filter(|r| r.len < holder.len && r.base >= end)
-            .map(|r| r.base)
-            .min()
-            .unwrap_or(usize::MAX)
-            .min(holder.base + holder.len);
+        let holder_end = holder_base + holder_len;
+        // The first smaller reservation beginning at the piece's end or
+        // later, if it begins before the holder's end.
+        let mut limit = holder_end;
+        for &(b, i) in &starts[starts.partition_point(|&(b, _)| b < end)..] {
+            if b >= holder_end {
+                break;
+            }
+            if regions[i].1 < holder_len {
+                limit = b;
+                break;
+            }
+        }
         spans.push((start, end, limit));
     }
     spans

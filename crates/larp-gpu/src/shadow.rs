@@ -72,6 +72,9 @@ pub(crate) struct Shadow {
     /// so by design): when ([`crate::host::now_ms`]) it is asked again
     /// ([`Shadow::retry_due`]); 0: never.
     retry_at: AtomicU64,
+    /// The wait before that asking ([`Shadow::asking_failed`]): doubled
+    /// at each one that fails too; 0 while none has failed.
+    retry_wait: AtomicU64,
     /// Ranges shaders of a submission not yet copied back may be writing:
     /// title memory there is older than the copy.
     pending: Mutex<Pending>,
@@ -735,6 +738,10 @@ const NOT_WATCHED: u8 = 2;
 /// before it is asked again ([`Shadow::retry_due`]), in milliseconds:
 /// `LARP_UNWATCHED_RETRY_MS`, 5,000 by default; 0 never asks again (a
 /// failed asking is then final, as it was).
+/// The longest wait between askings of a copy whose askings keep failing
+/// (memory reserved without write watch never answers): five minutes.
+const RETRY_MOST_MS: u64 = 300_000;
+
 fn retry_ms() -> u64 {
     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MS.get_or_init(|| {
@@ -1660,7 +1667,7 @@ impl Shadow {
     }
 
     /// Whether a copy marked not watched because its asking failed is to be
-    /// asked again now: [`retry_ms`] have passed since. A failure that does
+    /// asked again now: its wait has passed ([`Shadow::asking_failed`]). A failure that does
     /// not last (memory being remapped as the title streams, a reservation
     /// made since) then does not copy it whole at every refresh for the rest
     /// of the run. The next time is set here, so one caller asks. A copy
@@ -1683,13 +1690,28 @@ impl Shadow {
     }
 
     /// An asking failed: the copy is not watched, and asked again after
-    /// [`retry_ms`] (never when it is 0).
-    fn asking_failed(&self) {
+    /// [`retry_ms`] (never when it is 0); after an asking again that failed
+    /// too, twice as long as the last wait, up to [`RETRY_MOST_MS`]. The
+    /// time is spread over half to one and a half waits by the copy's
+    /// number: the copies of one frame that failed together are not all
+    /// asked again in one frame. (Asked again together and every 5 s,
+    /// thousands of copies that can never answer, each asking a question
+    /// of the kernel or three, came in bursts.)
+    fn asking_failed(&self, retrying: bool) {
         self.watched.store(NOT_WATCHED, Ordering::Relaxed);
-        let wait = retry_ms();
-        if wait > 0 {
-            self.retry_at.store(crate::host::now_ms() + wait, Ordering::Relaxed);
+        let first = retry_ms();
+        if first == 0 {
+            return;
         }
+        let wait = if retrying {
+            self.retry_wait.load(Ordering::Relaxed).max(first).saturating_mul(2).min(RETRY_MOST_MS.max(first))
+        } else {
+            first
+        };
+        self.retry_wait.store(wait, Ordering::Relaxed);
+        let spread = (self.id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) % wait.max(1);
+        self.retry_at
+            .store(crate::host::now_ms() + wait / 2 + spread, Ordering::Relaxed);
     }
 
     /// An asking answered: watched, and if it was asked again after a failed
@@ -1698,6 +1720,7 @@ impl Shadow {
         self.watched.store(1, Ordering::Relaxed);
         if retrying {
             self.retry_at.store(0, Ordering::Relaxed);
+            self.retry_wait.store(0, Ordering::Relaxed);
             RETRIES[1].fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -1863,6 +1886,7 @@ impl Shadow {
             copied: Mutex::new(vec![0; pages as usize]),
             watched: AtomicU8::new(0),
             retry_at: AtomicU64::new(0),
+            retry_wait: AtomicU64::new(0),
             pending: Mutex::default(),
             flights: Mutex::default(),
             before: Mutex::default(),
@@ -2827,7 +2851,7 @@ impl Shadow {
                     bytes += copied;
                     continue;
                 }
-                self.asking_failed();
+                self.asking_failed(retrying);
             }
             // Not watched (or nothing asked): copied whole.
             bytes += group.iter().map(|&(a, b)| self.update_free(a, b)).sum::<usize>();
@@ -2915,7 +2939,7 @@ impl Shadow {
                 }
                 return copied;
             }
-            self.asking_failed();
+            self.asking_failed(retrying);
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
