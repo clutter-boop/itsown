@@ -1,0 +1,43 @@
+# Builds the workspace on Windows the way Americas Launcher's custom runner
+# does (stable toolchain, `cargo build --release --workspace`), so a change
+# that does not compile is caught on its pull request, before a launcher
+# build. The diagnostics build is checked too: it compiles code a release
+# build leaves out.
+name: Windows build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust (stable, as the launcher installs it)
+        run: rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+
+      - name: Cache cargo downloads and build output
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: windows-stable-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            windows-stable-${{ hashFiles('Cargo.lock') }}-
+            windows-stable-
+
+      - name: Build (release, whole workspace)
+        run: cargo +stable-x86_64-pc-windows-msvc build --release --workspace
+
+      - name: Check the diagnostics build
+        run: cargo +stable-x86_64-pc-windows-msvc check -p larp --features diagnostics
