@@ -1648,9 +1648,25 @@ fn streamline_frame(
         static TRIES: AtomicU32 = AtomicU32::new(0);
         const SL_STUCK_AFTER: u32 = 90;
         const SL_STUCK_TRIES: u32 = 3;
+        // A present that came long after the one before is a slow frame of
+        // the title's: Streamline holds generation back by itself then (it
+        // resets its pacing past 100 ms), so one frame a present is no sign
+        // that it is stuck, and the streak starts again. Switched off and
+        // on there, it was remade in the middle of the city's slow frames
+        // (four times in a run with frames of 40 to 70 ms).
+        static LAST_AT: Mutex<Option<Instant>> = Mutex::new(None);
+        let slow = {
+            let mut last = held(&LAST_AT);
+            let now = Instant::now();
+            let gap = last.map(|t| now.saturating_duration_since(t));
+            *last = Some(now);
+            gap.is_some_and(|gap| stuck_gap().is_some_and(|most| gap > most))
+        };
         if presented >= 2 {
             STUCK.store(0, Relaxed);
             TRIES.store(0, Relaxed);
+        } else if slow {
+            STUCK.store(0, Relaxed);
         } else if TRIES.load(Relaxed) < SL_STUCK_TRIES {
             let stuck = STUCK.fetch_add(1, Relaxed) + 1;
             if stuck >= SL_STUCK_AFTER {
@@ -1680,6 +1696,15 @@ fn streamline_frame(
         }
     }
     false
+}
+
+/// The longest time between two of the title's presents that counts
+/// toward frame generation being stuck: `LARP_DLSSG_STUCK_MS`, 50 by
+/// default; 0 counts every present, as before.
+fn stuck_gap() -> Option<Duration> {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let ms = *MS.get_or_init(|| std::env::var("LARP_DLSSG_STUCK_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(50));
+    (ms > 0).then(|| Duration::from_millis(ms))
 }
 
 /// The swap chain's buffers are about to be made again: nothing of ours
