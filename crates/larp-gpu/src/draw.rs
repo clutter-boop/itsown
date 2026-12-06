@@ -545,7 +545,7 @@ const CHANGES_LOOKED: usize = 16;
 
 /// Whether title memory `[address, address + len)` meets one of `changes`
 /// (start, end).
-fn meets(changes: &[(u64, u64)], address: u64, len: u64) -> bool {
+fn change_meets(changes: &[(u64, u64)], address: u64, len: u64) -> bool {
     let end = address.saturating_add(len.max(1));
     changes.iter().any(|&(start, until)| start < end && address < until)
 }
@@ -574,7 +574,7 @@ impl Memo {
             match changes_since(self.seq, seq, &mut changes) {
                 Some(changes) => {
                     for slot in &mut self.slots {
-                        if slot.as_ref().is_some_and(|(a, l, _)| meets(changes, *a, *l)) {
+                        if slot.as_ref().is_some_and(|(a, l, _)| change_meets(changes, *a, *l)) {
                             *slot = None;
                             self.filled -= 1;
                         }
@@ -2884,7 +2884,7 @@ impl State {
             match changes_since(self.input_seq, seq, &mut changes) {
                 Some(changes) => {
                     for &(index, _, address, len) in &self.input_copies {
-                        if meets(changes, address, len) {
+                        if change_meets(changes, address, len) {
                             if index {
                                 self.input_index = None;
                             } else {
