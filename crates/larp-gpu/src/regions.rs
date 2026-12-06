@@ -760,10 +760,13 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
     coherent(base, len, protect);
     committed_heap(base, len, kind, flags, protect);
     let mut regions = REGIONS.write().unwrap_or_else(|e| e.into_inner());
-    // Whether it carries the execute-read label, now or before this call.
+    // Whether it carries the execute-read label, and whether it has the
+    // graphics heap's flags, now or before this call.
     let mut labelled = protect & GPU_EXECUTE_READ != 0;
+    let mut graphics = flags == GRAPHICS_HEAP;
     if let Some(r) = regions.iter_mut().find(|r| r.base == base && r.len == len) {
         labelled |= r.protect & GPU_EXECUTE_READ != 0;
+        graphics |= r.flags == GRAPHICS_HEAP;
         (r.kind, r.flags, r.protect) = (kind, flags, protect);
     } else {
         regions.push(Region {
@@ -775,9 +778,12 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
             counts: [const { AtomicU64::new(0) }; COUNTS],
         });
     }
-    // Under the regions' lock: the spans are never older than a change
-    // another thread has seen made.
+    // Under the regions' lock: the spans and the graphics heap's runs are
+    // never older than a change another thread has seen made.
     exec_spans_after(&regions, base, len, labelled);
+    if graphics {
+        *GRAPHICS_RUNS.write().unwrap_or_else(|e| e.into_inner()) = graphics_runs(&regions);
+    }
 }
 
 fn smallest(regions: &[Region], at: usize) -> Option<&Region> {
@@ -1074,7 +1080,7 @@ pub(crate) fn asked(from: usize, us: u64) {
 }
 
 /// Reservations told since the start ([`reserved`]): what a list taken
-/// from [`with_flags`] is as old as.
+/// from [`graphics_heap`] is as old as.
 static RESERVED: AtomicU64 = AtomicU64::new(0);
 
 /// The count of reservations told so far.
@@ -1082,25 +1088,44 @@ pub(crate) fn told() -> u64 {
     RESERVED.load(Relaxed)
 }
 
-/// The reservations made with these XMem flags, as (base, bytes).
-pub(crate) fn with_flags(flags: u64) -> Vec<(usize, usize)> {
-    let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
-    regions.iter().filter(|r| r.flags == flags).map(|r| (r.base, r.len)).collect()
-}
-
 /// The flags of the title's reservations that make up its graphics heap.
 const GRAPHICS_HEAP: u64 = 0x27;
 
-/// Whether `[at, end)` lies in the title's graphics heap.
-pub(crate) fn in_graphics_heap(at: usize, end: usize) -> bool {
-    let mut regions = with_flags(GRAPHICS_HEAP);
-    regions.sort_unstable();
-    let mut reached = at;
-    for (base, len) in regions {
-        if base <= reached && base + len > reached {
-            reached = base + len;
+/// [`graphics_heap`]'s runs, made again under the regions' write lock at
+/// each change of a reservation with the graphics heap's flags
+/// ([`reserved`]). Asked when a copy is planned (`crate::shadow`) and by
+/// each recording thread after any reservation (`crate::descriptor::stage`),
+/// which each took the reservations' lock, filtered every reservation the
+/// title has made, sorted them and joined them, a list that only grows.
+static GRAPHICS_RUNS: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
+
+/// The runs of `regions` with the graphics heap's flags, as
+/// [`graphics_heap`] gives them.
+fn graphics_runs(regions: &[Region]) -> Vec<(u64, u64)> {
+    let mut parts: Vec<(usize, usize)> =
+        regions.iter().filter(|r| r.flags == GRAPHICS_HEAP).map(|r| (r.base, r.len)).collect();
+    parts.sort_unstable();
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    for (base, len) in parts {
+        let (start, end) = (base as u64, (base + len) as u64);
+        match runs.last_mut() {
+            Some(run) if start <= run.1 => run.1 = run.1.max(end),
+            _ => runs.push((start, end)),
         }
     }
+    runs
+}
+
+/// Whether `[at, end)` lies in the title's graphics heap: within the run
+/// that holds `at` (the reservations that touch joined, so the same as
+/// following them from `at` one by one in order of address).
+pub(crate) fn in_graphics_heap(at: usize, end: usize) -> bool {
+    let runs = GRAPHICS_RUNS.read().unwrap_or_else(|e| e.into_inner());
+    let i = runs.partition_point(|r| r.0 as usize <= at);
+    let reached = match i.checked_sub(1).map(|i| runs[i]) {
+        Some((_, run_end)) if at < run_end as usize => run_end as usize,
+        _ => at,
+    };
     reached >= end
 }
 
@@ -1110,17 +1135,7 @@ pub(crate) fn in_graphics_heap(at: usize, end: usize) -> bool {
 /// The title hands memory there out anew
 /// every frame; the reservations themselves stand for the run.
 pub(crate) fn graphics_heap() -> Vec<(u64, u64)> {
-    let mut regions = with_flags(GRAPHICS_HEAP);
-    regions.sort_unstable();
-    let mut runs: Vec<(u64, u64)> = Vec::new();
-    for (base, len) in regions {
-        let (start, end) = (base as u64, (base + len) as u64);
-        match runs.last_mut() {
-            Some(run) if start <= run.1 => run.1 = run.1.max(end),
-            _ => runs.push((start, end)),
-        }
-    }
-    runs
+    GRAPHICS_RUNS.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// `len` bytes at `from` were read by one of the two functions every read

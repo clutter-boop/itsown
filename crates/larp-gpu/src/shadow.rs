@@ -3036,6 +3036,7 @@ impl Shadow {
             // Final ranges there (`crate::finals`): taken once per
             // generation, then left alone.
             let once = |a: usize, b: usize| {
+                #[cfg(feature = "diagnostics")]
                 crate::regions::why(a, b, crate::regions::Why::Final);
                 self.copy(a, b)
             };
@@ -3047,6 +3048,11 @@ impl Shadow {
                 None => vec![(lo, hi)],
             };
             for (a, b) in plain {
+                // Counted for the reservations' table, which only
+                // diagnostics builds log, as every other caller does: the
+                // count looks up the reservation, a pass over every one the
+                // title has made, for each range.
+                #[cfg(feature = "diagnostics")]
                 crate::regions::why(a, b, crate::regions::Why::BySize);
                 copied += self.copy(a, b);
             }
