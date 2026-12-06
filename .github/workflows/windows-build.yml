@@ -1,0 +1,55 @@
+# Builds the workspace on Windows the way Americas Launcher's custom runner
+# does (stable toolchain, `cargo build --release --workspace`), so a change
+# that does not compile is caught on its pull request, before a launcher
+# build. The diagnostics build is checked too: it compiles code a release
+# build leaves out.
+name: Windows build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      # A plain clone of the branch being built: the repository uses SHA-256
+      # object names, which actions/checkout cannot fetch ("couldn't find
+      # remote ref <64 hex digits>").
+      - name: Check out (git clone)
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          git -c http.extraheader="AUTHORIZATION: basic $auth" clone --depth 1 --branch "$BRANCH" "https://github.com/$REPO" .
+          git log -1 --oneline
+
+      - name: Rust (stable, as the launcher installs it)
+        run: rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+
+      - name: Cache cargo downloads and build output
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: windows-stable-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            windows-stable-${{ hashFiles('Cargo.lock') }}-
+            windows-stable-
+
+      - name: Build (release, whole workspace)
+        run: cargo +stable-x86_64-pc-windows-msvc build --release --workspace
+
+      - name: Check the diagnostics build
+        run: cargo +stable-x86_64-pc-windows-msvc check -p larp --features diagnostics
