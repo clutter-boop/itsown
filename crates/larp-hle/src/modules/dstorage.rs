@@ -23,7 +23,6 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
@@ -934,7 +933,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
                 if !bounce {
                     return read_into(request, out).map(|()| size);
                 }
-                let mut data = vec![0; size];
+                let mut data = Scratch::take(READ, size);
                 read_into(request, &mut data)?;
                 out.copy_from_slice(&data);
                 Ok(size)
@@ -1004,15 +1003,95 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
 
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
-fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn unpacked_source(request: &Request, bc: u8) -> Result<Source, HRESULT> {
     let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
+        let mut packed = Scratch::take(INFLATED, request.intermediate_size as usize);
         let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
-        packed.truncate(n);
-        return Ok(Cow::Owned(packed));
+        packed.len = n;
+        return Ok(Source::Read(packed));
     }
     Ok(source)
+}
+
+/// A request's source: the title's memory, or read (and inflated) into a
+/// worker's [`Scratch`].
+enum Source {
+    Memory(&'static [u8]),
+    Read(Scratch),
+}
+
+impl std::ops::Deref for Source {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Source::Memory(bytes) => bytes,
+            Source::Read(scratch) => scratch,
+        }
+    }
+}
+
+/// [`Scratch`]'s buffers: what a source is read into, and what zlib
+/// inflates it into before BCPack.
+const READ: usize = 0;
+const INFLATED: usize = 1;
+
+/// The largest buffer a worker keeps; a larger request's is made for it
+/// and dropped, as every one was. Sixteen workers keep 64 MB at most.
+const KEPT_MOST: usize = 2 << 20;
+
+thread_local! {
+    /// Per thread (the workers), the buffers of the last requests, kept for
+    /// the next: some 2,100 requests a second in the city each made one or
+    /// two buffers of their size and zeroed them before reading over them.
+    static KEPT: std::cell::RefCell<[Vec<u8>; 2]> = const { std::cell::RefCell::new([Vec::new(), Vec::new()]) };
+}
+
+/// `len` bytes of a buffer for one request, a kept one where there is
+/// one ([`KEPT`]), given back when dropped. Its bytes are what an earlier
+/// request left: every user writes what it then reads (a read fills all
+/// of it or fails; an inflate's length is what it wrote).
+struct Scratch {
+    which: usize,
+    buffer: Vec<u8>,
+    len: usize,
+}
+
+impl Scratch {
+    fn take(which: usize, len: usize) -> Scratch {
+        let mut buffer = if len <= KEPT_MOST {
+            KEPT.with_borrow_mut(|kept| std::mem::take(&mut kept[which]))
+        } else {
+            Vec::new()
+        };
+        if buffer.len() < len {
+            buffer.reserve_exact(len - buffer.len());
+            buffer.resize(len, 0);
+        }
+        Scratch { which, buffer, len }
+    }
+}
+
+impl std::ops::Deref for Scratch {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.buffer[..self.len]
+    }
+}
+
+impl std::ops::DerefMut for Scratch {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.buffer[..self.len]
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if self.buffer.capacity() <= KEPT_MOST {
+            let buffer = std::mem::take(&mut self.buffer);
+            KEPT.with_borrow_mut(|kept| kept[self.which] = buffer);
+        }
+    }
 }
 
 /// The last stage into `out` (the destination's size): BCPack with
@@ -1103,17 +1182,17 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn read_source(request: &Request) -> Result<Source, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        return Ok(Source::Memory(bytes));
     }
-    let mut bytes = vec![0; size];
+    let mut bytes = Scratch::take(READ, size);
     read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+    Ok(Source::Read(bytes))
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
